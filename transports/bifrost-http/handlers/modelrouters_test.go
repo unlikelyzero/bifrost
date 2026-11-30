@@ -537,6 +537,72 @@ func TestModelRouterListAcrossRouters(t *testing.T) {
 	}
 }
 
+// TestModelRouterListPages pins the routers list's paged form, as the routing rule list had:
+// limit and offset page the routers oldest first with the total count, search matches the name,
+// description or id ignoring case, and include_keywords=false leaves the classifier keywords out
+// of either form while a router read by id keeps them.
+func TestModelRouterListPages(t *testing.T) {
+	h, _, _ := modelRouterHandler(t)
+	for _, id := range []string{"zulu", "mike", "alpha", "bravo"} {
+		modelRouterOK(t, h.createModelRouter, routerBody(id, "Router "+id), nil)
+	}
+	list := func(query string) (int, map[string]any) {
+		t.Helper()
+		ctx := newTestRequestCtx("")
+		ctx.Request.SetRequestURI("/api/routing/model-routers?" + query)
+		h.listModelRouters(ctx)
+		var decoded map[string]any
+		require.NoError(t, json.Unmarshal(ctx.Response.Body(), &decoded))
+		return ctx.Response.StatusCode(), decoded
+	}
+	listed := func(body map[string]any) (ids []string, keywords []any) {
+		routers, _ := body["routers"].([]any)
+		for _, router := range routers {
+			fields, _ := router.(map[string]any)
+			ids = append(ids, fields["id"].(string))
+			keywords = append(keywords, fields["keywords"])
+		}
+		return ids, keywords
+	}
+
+	status, page := list("limit=2&offset=1")
+	require.Equal(t, fasthttp.StatusOK, status, page)
+	ids, _ := listed(page)
+	assert.Equal(t, []string{"mike", "alpha"}, ids, "a page of routers, oldest first")
+	assert.Equal(t, map[string]any{"count": float64(2), "total_count": float64(4), "limit": float64(2), "offset": float64(1)},
+		map[string]any{"count": page["count"], "total_count": page["total_count"], "limit": page["limit"], "offset": page["offset"]})
+
+	_, page = list("search=ALPHA")
+	ids, _ = listed(page)
+	assert.Equal(t, []string{"alpha"}, ids, "search matches the id, ignoring case")
+	assert.Equal(t, float64(1), page["total_count"])
+	assert.Equal(t, float64(25), page["limit"], "a search pages 25 routers unless asked otherwise")
+	_, page = list("search=router%20b")
+	ids, _ = listed(page)
+	assert.Equal(t, []string{"bravo"}, ids, "search matches the name")
+
+	_, page = list("")
+	ids, keywords := listed(page)
+	assert.Equal(t, []string{"zulu", "mike", "alpha", "bravo"}, ids, "without paging every router is listed")
+	assert.NotContains(t, page, "total_count")
+	assert.Equal(t, []any{"s"}, keywords[0].(map[string]any)["simple_keywords"], "the list carries the keywords by default")
+	for _, query := range []string{"include_keywords=false", "limit=2&include_keywords=false"} {
+		_, page = list(query)
+		_, keywords = listed(page)
+		require.NotEmpty(t, keywords, query)
+		for _, kw := range keywords {
+			assert.Empty(t, kw.(map[string]any)["simple_keywords"], query)
+		}
+	}
+	read := modelRouterRead(t, h, "zulu")
+	assert.Equal(t, []any{"s"}, read["keywords"].(map[string]any)["simple_keywords"], "a router read by id keeps its keywords")
+
+	for _, query := range []string{"limit=x", "offset=-1", "include_keywords=maybe"} {
+		status, _ = list(query)
+		assert.Equal(t, fasthttp.StatusBadRequest, status, query)
+	}
+}
+
 // TestModelRouterDeleteFreesNameAndPriority pins that a deleted router leaves
 // nothing behind: a new router can take its id, its name and its priority, and
 // does not inherit the targets the deleted one had. Deleting a router that does
